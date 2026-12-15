@@ -3,6 +3,7 @@ from pathlib import Path
 import base64
 import html
 import io
+import time
 
 import numpy as np
 from PIL import Image, ImageFile, ImageOps
@@ -20,6 +21,8 @@ IMAGE_SIZE = 224
 CACHE_SHORT_SIDE = 256
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
+WARMUP_PASSES = 3
+LATENCY_REPS = 3
 
 CLASS_NAMES = [
     "cardboard",
@@ -177,18 +180,54 @@ def load_trained_model(arch: str, ckpt_path_str: str, file_sig: tuple[int, int])
     model = build_model(arch, num_classes=len(class_names))
     model.load_state_dict(state_dict)
     model.to(device).eval()
+
+    # Warm-up ringan agar pengukuran waktu inferensi gambar pertama stabil
+    dummy = torch.zeros(1, 3, IMAGE_SIZE, IMAGE_SIZE, device=device)
+    with torch.inference_mode():
+        for _ in range(WARMUP_PASSES):
+            _ = model(dummy)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
     return model, class_names, device
 
 
 @torch.inference_mode()
-def predict_single(model: nn.Module, tensor_chw: torch.Tensor, device: torch.device) -> np.ndarray:
-    """Kembalikan array probabilitas softmax (7 kelas) untuk satu gambar."""
+def predict_single(
+    model: nn.Module,
+    tensor_chw: torch.Tensor,
+    device: torch.device,
+    reps: int = LATENCY_REPS,
+) -> tuple[np.ndarray, float]:
+    """Kembalikan (array probabilitas softmax 7 kelas, median waktu inferensi ms)."""
     x = tensor_chw.unsqueeze(0).to(device)
-    logits = model(x).float()
-    probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
+    is_cuda = device.type == "cuda"
+    timings_ms: list[float] = []
+    logits = None
+    for _ in range(max(1, reps)):
+        if is_cuda:
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        logits = model(x)
+        if is_cuda:
+            torch.cuda.synchronize()
+        timings_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    probs = torch.softmax(logits.float(), dim=1)[0].cpu().numpy()
     if not np.isfinite(probs).all():
         raise ValueError("Output probabilitas model tidak valid (NaN/Inf).")
-    return probs
+    latency_ms = float(np.median(timings_ms))
+    return probs, latency_ms
+
+
+def describe_device(device: torch.device) -> str:
+    """Kembalikan deskripsi ringkas perangkat inferensi untuk footnote pengukuran."""
+    if device.type == "cuda":
+        try:
+            return f"GPU CUDA ({torch.cuda.get_device_name(device)})"
+        except Exception:
+            return "GPU CUDA"
+    return "CPU lokal"
 
 
 def pil_to_data_uri(img: Image.Image, max_side: int = 420) -> str:
@@ -221,6 +260,7 @@ st.markdown(
         --wv-text-muted: rgba(128, 128, 128, 0.85);
         --wv-surface: rgba(128, 128, 128, 0.08);
         --wv-surface-subtle: rgba(128, 128, 128, 0.06);
+        --wv-metric-bg: rgba(128, 128, 128, 0.07);
         --wv-border: rgba(128, 128, 128, 0.25);
         --wv-track: rgba(128, 128, 128, 0.22);
         --wv-track-soft: rgba(128, 128, 128, 0.18);
@@ -249,6 +289,7 @@ st.markdown(
           --wv-text-muted: light-dark(#64748b, #94a3b8);
           --wv-surface: light-dark(#ffffff, #161b24);
           --wv-surface-subtle: light-dark(#f8fafc, #131720);
+          --wv-metric-bg: light-dark(#f8fafc, rgba(255, 255, 255, 0.04));
           --wv-border: light-dark(#e2e8f0, rgba(148, 163, 184, 0.24));
           --wv-track: light-dark(#e2e8f0, rgba(148, 163, 184, 0.22));
           --wv-track-soft: light-dark(#e8edf4, rgba(148, 163, 184, 0.18));
@@ -363,22 +404,32 @@ st.markdown(
       .wv-conf-block {
         margin-top: auto;
       }
-      .wv-conf-row {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        margin-bottom: 0.35rem;
+      .wv-metrics-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.6rem;
+        margin-bottom: 0.75rem;
       }
-      .wv-conf-title {
-        font-size: 0.82rem;
-        color: var(--wv-text-secondary);
+      .wv-metric-box {
+        background: var(--wv-metric-bg);
+        border: 1px solid var(--wv-border);
+        border-radius: 9px;
+        padding: 0.55rem 0.7rem;
+      }
+      .wv-metric-label {
+        font-size: 0.74rem;
+        color: var(--wv-text-muted);
         font-weight: 600;
+        margin-bottom: 0.15rem;
+        white-space: nowrap;
       }
-      .wv-conf-val {
-        font-size: 1.2rem;
+      .wv-metric-val {
+        font-size: 1.15rem;
         font-weight: 700;
         color: var(--wv-text-primary, inherit);
         font-variant-numeric: tabular-nums;
+        line-height: 1.25;
+        white-space: nowrap;
       }
       .wv-bar-track {
         width: 100%;
@@ -407,6 +458,13 @@ st.markdown(
         background: var(--wv-diff-bg);
         border: 1px solid var(--wv-diff-border);
         color: var(--wv-diff-text, inherit);
+      }
+      .wv-footnote {
+        font-size: 0.76rem;
+        color: var(--wv-text-muted);
+        margin-top: 0.45rem;
+        margin-bottom: 0.75rem;
+        line-height: 1.4;
       }
       .wv-prob-header {
         font-size: 0.95rem;
@@ -523,15 +581,17 @@ st.markdown(
 results = {}
 try:
     for arch, (model, class_names, device) in loaded.items():
-        probs = predict_single(model, input_tensor, device)
+        probs, latency_ms = predict_single(model, input_tensor, device)
         top_idx = int(probs.argmax())
         pred_cls = class_names[top_idx]
         results[arch] = {
             "pred": pred_cls,
             "pred_id": CLASS_LABELS_ID.get(pred_cls, pred_cls),
             "conf": float(probs[top_idx]) * 100.0,
+            "latency_ms": latency_ms,
             "probs": probs,
             "class_names": class_names,
+            "device": device,
         }
 except Exception as exc:
     st.error(f"Gagal menjalankan inferensi model: {exc}")
@@ -558,9 +618,15 @@ for col, arch in zip((col_left, col_right), ("mobilenet_v2", "efficientnet_b0"))
               <div class="wv-pred-class">{pred_title}</div>
               <div class="wv-pred-id">{pred_id}</div>
               <div class="wv-conf-block">
-                <div class="wv-conf-row">
-                  <span class="wv-conf-title">Confidence</span>
-                  <span class="wv-conf-val">{res['conf']:.1f}%</span>
+                <div class="wv-metrics-grid">
+                  <div class="wv-metric-box">
+                    <div class="wv-metric-label">Confidence</div>
+                    <div class="wv-metric-val">{res['conf']:.1f}%</div>
+                  </div>
+                  <div class="wv-metric-box">
+                    <div class="wv-metric-label">Waktu Proses</div>
+                    <div class="wv-metric-val">{res['latency_ms']:.1f} ms</div>
+                  </div>
                 </div>
                 <div class="wv-bar-track">
                   <div class="wv-bar-fill" style="width: {bar_w:.1f}%; background: {accent};"></div>
@@ -571,26 +637,50 @@ for col, arch in zip((col_left, col_right), ("mobilenet_v2", "efficientnet_b0"))
             unsafe_allow_html=True,
         )
 
-# Baris ringkas kesepakatan kedua model
+# Baris ringkas kesepakatan kelas & perbandingan kecepatan nyata
 m_res = results["mobilenet_v2"]
 e_res = results["efficientnet_b0"]
+m_ms = m_res["latency_ms"]
+e_ms = e_res["latency_ms"]
+
 if m_res["pred"] == e_res["pred"]:
-    diff_pp = abs(round(e_res["conf"], 1) - round(m_res["conf"], 1))
+    if m_ms > 0 and e_ms / m_ms >= 1.05:
+        ratio = e_ms / m_ms
+        speed_note = (
+            f"MobileNetV2 memproses <b>{ratio:.2f}× lebih cepat</b> "
+            f"({m_ms:.1f} ms vs {e_ms:.1f} ms)."
+        )
+    else:
+        speed_note = (
+            f"Perbandingan waktu proses: MobileNetV2 <b>{m_ms:.1f} ms</b> "
+            f"vs EfficientNet-B0 <b>{e_ms:.1f} ms</b>."
+        )
     st.markdown(
         f'<div class="wv-summary wv-agree">'
         f'Kedua model sepakat memprediksi <b>{html.escape(e_res["pred"])}</b> '
-        f'({html.escape(e_res["pred_id"])}) dengan selisih confidence <b>{diff_pp:.1f}%</b>.'
+        f'({html.escape(e_res["pred_id"])}). {speed_note}'
         f'</div>',
         unsafe_allow_html=True,
     )
 else:
     st.markdown(
         f'<div class="wv-summary wv-diff">'
-        f'Prediksi berbeda — <b>MobileNetV2:</b> {html.escape(m_res["pred"])} ({m_res["conf"]:.1f}%) '
-        f'vs <b>EfficientNet-B0:</b> {html.escape(e_res["pred"])} ({e_res["conf"]:.1f}%).'
+        f'Prediksi berbeda — <b>MobileNetV2:</b> {html.escape(m_res["pred"])} '
+        f'({m_res["conf"]:.1f}%, {m_ms:.1f} ms) vs '
+        f'<b>EfficientNet-B0:</b> {html.escape(e_res["pred"])} '
+        f'({e_res["conf"]:.1f}%, {e_ms:.1f} ms).'
         f'</div>',
         unsafe_allow_html=True,
     )
+
+device_label = html.escape(describe_device(m_res["device"]))
+st.markdown(
+    f'<div class="wv-footnote">'
+    f'Pengukuran waktu inferensi pada {device_label} · batch size 1 · '
+    f'median {LATENCY_REPS} pass setelah {WARMUP_PASSES}× warm-up.'
+    f'</div>',
+    unsafe_allow_html=True,
+)
 
 # Rincian opsional (tertutup secara default supaya layar utama tetap bersih)
 with st.expander("Lihat rincian probabilitas seluruh 7 kelas"):
