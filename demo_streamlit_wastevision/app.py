@@ -5,11 +5,15 @@ import html
 import io
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageFile, ImageOps
 import streamlit as st
 import torch
 import torch.nn as nn
 from torchvision import models, transforms
+
+# Izinkan JPEG yang sedikit terpotong (umum dari unduhan browser/WhatsApp) tetap terbaca
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+BICUBIC = getattr(Image, "Resampling", Image).BICUBIC
 
 # ---------------- Konfigurasi (identik dengan notebook _(3).ipynb) ----------------
 IMAGE_SIZE = 224
@@ -40,15 +44,13 @@ CLASS_LABELS_ID = {
 MODEL_SPECS = {
     "mobilenet_v2": {
         "label": "MobileNetV2",
-        "color": "#1f77b4",
-        "bg_soft": "#f0f7ff",
+        "color_var": "--wv-accent-mobilenet",
         "meta": "2,23 M parameter · 9,18 MB · Test Acc 92,53%",
         "filename": "mobilenet_v2_best.pt",
     },
     "efficientnet_b0": {
         "label": "EfficientNet-B0",
-        "color": "#d95f02",
-        "bg_soft": "#fff6f0",
+        "color_var": "--wv-accent-efficientnet",
         "meta": "4,02 M parameter · 16,37 MB · Test Acc 93,47%",
         "filename": "efficientnet_b0_best.pt",
     },
@@ -59,24 +61,54 @@ BASE_DIR = Path(__file__).resolve().parent
 
 # ---------------- Preprocessing (100% sama dengan notebook) ----------------
 def to_rgb(img: Image.Image) -> Image.Image:
-    """Konversi ke RGB; jika PNG transparan, tempelkan ke latar putih."""
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+    """Konversi ke RGB; jika gambar transparan, tempelkan ke latar putih."""
+    if img.mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in img.info:
         img = img.convert("RGBA")
         bg = Image.new("RGB", img.size, (255, 255, 255))
         bg.paste(img, mask=img.split()[-1])
         return bg
+    if img.mode.startswith("I;16") or img.mode in ("I", "F"):
+        arr = np.asarray(img, dtype=np.float32)
+        hi = float(np.nanmax(arr)) if arr.size else 0.0
+        lo = float(np.nanmin(arr)) if arr.size else 0.0
+        if hi > lo:
+            arr = (arr - lo) / (hi - lo) * 255.0
+        else:
+            arr = np.zeros_like(arr)
+        return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="L").convert("RGB")
     return img.convert("RGB")
 
 
-def standardize_image(img: Image.Image) -> Image.Image:
+def safe_exif_transpose(img: Image.Image) -> Image.Image:
+    """Koreksi rotasi EXIF dengan fallback aman bila metadata EXIF rusak."""
+    try:
+        return ImageOps.exif_transpose(img)
+    except Exception:
+        return img
+
+
+def standardize_image(img: Image.Image, apply_exif: bool = True) -> Image.Image:
     """Koreksi rotasi EXIF, ubah ke RGB, dan perkecil sisi pendek ke 256 px bila lebih besar."""
-    img = to_rgb(ImageOps.exif_transpose(img))
+    if apply_exif:
+        img = safe_exif_transpose(img)
+    img = to_rgb(img)
     w, h = img.size
     if min(w, h) > CACHE_SHORT_SIDE:
         s = CACHE_SHORT_SIDE / min(w, h)
         new_size = (max(1, round(w * s)), max(1, round(h * s)))
-        img = img.resize(new_size, Image.BICUBIC, reducing_gap=3.0)
+        img = img.resize(new_size, BICUBIC, reducing_gap=3.0)
     return img
+
+
+def load_and_standardize_image(raw_bytes: bytes) -> tuple[Image.Image, tuple[int, int]]:
+    """Baca byte gambar, koreksi rotasi EXIF, ambil ukuran asli, lalu standarisasi RGB <= 256 px."""
+    if not raw_bytes:
+        raise ValueError("File gambar kosong.")
+    with Image.open(io.BytesIO(raw_bytes)) as raw_im:
+        oriented_im = safe_exif_transpose(raw_im)
+        orig_size = oriented_im.size
+        clean_im = standardize_image(oriented_im, apply_exif=False)
+    return clean_im, orig_size
 
 
 EVAL_TRANSFORM = transforms.Compose([
@@ -115,21 +147,32 @@ def find_checkpoint(arch: str) -> Path | None:
 
 
 @st.cache_resource(show_spinner="Memuat model...")
-def load_trained_model(arch: str, ckpt_path_str: str, mtime: float):
+def load_trained_model(arch: str, ckpt_path_str: str, file_sig: tuple[int, int]):
     """Muat checkpoint terbaik hasil training Kaggle ke perangkat aktif (CPU/CUDA)."""
-    del mtime  # dipakai sebagai kunci cache bila file .pt diperbarui
+    del file_sig  # dipakai sebagai kunci cache bila file .pt diperbarui
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
         ck = torch.load(ckpt_path_str, map_location="cpu", weights_only=False)
     except TypeError:
         ck = torch.load(ckpt_path_str, map_location="cpu")
 
+    if isinstance(ck, dict) and ck.get("arch") and ck["arch"] != arch:
+        raise ValueError(
+            f"Checkpoint `{Path(ckpt_path_str).name}` berisi arsitektur `{ck['arch']}`, "
+            f"padahal yang diharapkan `{arch}`."
+        )
+
     state_dict = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+    if not isinstance(state_dict, dict):
+        raise ValueError(f"Format checkpoint `{Path(ckpt_path_str).name}` tidak valid.")
+
     class_names = (
         list(ck["class_names"])
         if isinstance(ck, dict) and "class_names" in ck
         else CLASS_NAMES
     )
+    if not class_names:
+        raise ValueError("Daftar kelas pada checkpoint kosong.")
 
     model = build_model(arch, num_classes=len(class_names))
     model.load_state_dict(state_dict)
@@ -143,13 +186,15 @@ def predict_single(model: nn.Module, tensor_chw: torch.Tensor, device: torch.dev
     x = tensor_chw.unsqueeze(0).to(device)
     logits = model(x).float()
     probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
+    if not np.isfinite(probs).all():
+        raise ValueError("Output probabilitas model tidak valid (NaN/Inf).")
     return probs
 
 
 def pil_to_data_uri(img: Image.Image, max_side: int = 420) -> str:
     """Ubah PIL Image ke data URI agar tampil tajam tanpa warning versi Streamlit."""
     preview = img.copy()
-    preview.thumbnail((max_side, max_side), Image.BICUBIC)
+    preview.thumbnail((max_side, max_side), BICUBIC)
     buf = io.BytesIO()
     preview.save(buf, format="JPEG", quality=92)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -166,26 +211,94 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+      /* Fallback agar browser & versi Streamlit lama ikut mendeteksi tema sistem */
+      :root {
+        color-scheme: light dark;
+      }
+      /* Variabel warna universal (tetap terbaca di mode terang maupun gelap di semua browser) */
+      [data-testid="stApp"] {
+        --wv-text-secondary: rgba(128, 128, 128, 0.95);
+        --wv-text-muted: rgba(128, 128, 128, 0.85);
+        --wv-surface: rgba(128, 128, 128, 0.08);
+        --wv-surface-subtle: rgba(128, 128, 128, 0.06);
+        --wv-border: rgba(128, 128, 128, 0.25);
+        --wv-track: rgba(128, 128, 128, 0.22);
+        --wv-track-soft: rgba(128, 128, 128, 0.18);
+        --wv-shadow-color: rgba(0, 0, 0, 0.14);
+        --wv-img-shadow-color: rgba(0, 0, 0, 0.18);
+        --wv-code-bg: rgba(128, 128, 128, 0.14);
+        --wv-code-border: rgba(128, 128, 128, 0.24);
+        --wv-accent-mobilenet: #1f77b4;
+        --wv-accent-efficientnet: #d95f02;
+        --wv-agree-bg: rgba(22, 163, 74, 0.14);
+        --wv-agree-border: rgba(22, 163, 74, 0.40);
+        --wv-diff-bg: rgba(217, 119, 6, 0.14);
+        --wv-diff-border: rgba(217, 119, 6, 0.42);
+      }
+      @supports (color: color-mix(in srgb, currentColor 75%, transparent)) {
+        [data-testid="stApp"] {
+          --wv-text-secondary: color-mix(in srgb, currentColor 78%, transparent);
+          --wv-text-muted: color-mix(in srgb, currentColor 64%, transparent);
+        }
+      }
+      /* Palet presisi Terang & Gelap — otomatis sinkron dengan toggle tema Streamlit (Settings) & OS */
+      @supports (color: light-dark(white, black)) {
+        [data-testid="stApp"] {
+          --wv-text-primary: light-dark(#0f172a, #f8fafc);
+          --wv-text-secondary: light-dark(#475569, #cbd5e1);
+          --wv-text-muted: light-dark(#64748b, #94a3b8);
+          --wv-surface: light-dark(#ffffff, #161b24);
+          --wv-surface-subtle: light-dark(#f8fafc, #131720);
+          --wv-border: light-dark(#e2e8f0, rgba(148, 163, 184, 0.24));
+          --wv-track: light-dark(#e2e8f0, rgba(148, 163, 184, 0.22));
+          --wv-track-soft: light-dark(#e8edf4, rgba(148, 163, 184, 0.18));
+          --wv-shadow-color: light-dark(rgba(15, 23, 42, 0.06), rgba(0, 0, 0, 0.40));
+          --wv-img-shadow-color: light-dark(rgba(15, 23, 42, 0.10), rgba(0, 0, 0, 0.48));
+          --wv-code-bg: light-dark(#f1f5f9, rgba(148, 163, 184, 0.16));
+          --wv-code-border: light-dark(#e2e8f0, rgba(148, 163, 184, 0.26));
+          --wv-code-text: light-dark(#0f172a, #e2e8f0);
+          --wv-accent-mobilenet: light-dark(#1f77b4, #60a5fa);
+          --wv-accent-efficientnet: light-dark(#c95400, #fb923c);
+          --wv-agree-bg: light-dark(#f0fdf4, rgba(34, 197, 94, 0.15));
+          --wv-agree-border: light-dark(#bbf7d0, rgba(74, 222, 128, 0.38));
+          --wv-agree-text: light-dark(#166534, #bbf7d0);
+          --wv-diff-bg: light-dark(#fffbeb, rgba(245, 158, 11, 0.15));
+          --wv-diff-border: light-dark(#fde68a, rgba(251, 191, 36, 0.42));
+          --wv-diff-text: light-dark(#92400e, #fde68a);
+        }
+      }
+      /* Beri ruang atas lebih besar dari tinggi header bar Streamlit (3.75rem) agar judul tidak terpotong */
+      [data-testid="stMainBlockContainer"].block-container,
       .block-container {
         max-width: 880px;
-        padding-top: 2rem;
+        padding-top: 5rem;
         padding-bottom: 2.5rem;
       }
       .wv-title {
         font-size: 1.75rem;
         font-weight: 700;
-        color: #0f172a;
-        margin: 0 0 0.25rem 0;
+        color: var(--wv-text-primary, inherit);
+        margin: 0 0 0.35rem 0;
+        line-height: 1.3;
         letter-spacing: -0.01em;
       }
       .wv-sub {
         font-size: 0.95rem;
-        color: #475569;
+        color: var(--wv-text-secondary);
         margin: 0 0 1.25rem 0;
+        line-height: 1.55;
+      }
+      [data-testid="stMarkdownContainer"] .wv-sub code {
+        background: var(--wv-code-bg);
+        border: 1px solid var(--wv-code-border);
+        color: var(--wv-code-text, inherit);
+        padding: 0.08rem 0.38rem;
+        border-radius: 5px;
+        font-size: 0.84em;
       }
       .wv-preview-box {
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: var(--wv-surface-subtle);
+        border: 1px solid var(--wv-border);
         border-radius: 12px;
         padding: 1rem;
         text-align: center;
@@ -195,51 +308,60 @@ st.markdown(
         max-height: 250px;
         max-width: 100%;
         border-radius: 8px;
-        box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+        border: 1px solid var(--wv-border);
+        box-shadow: 0 2px 8px var(--wv-img-shadow-color);
       }
       .wv-caption {
         font-size: 0.82rem;
-        color: #64748b;
+        color: var(--wv-text-muted);
         margin-top: 0.55rem;
+        word-break: break-word;
       }
       .wv-card {
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
+        background: var(--wv-surface);
+        border: 1px solid var(--wv-border);
         border-radius: 12px;
         padding: 1.2rem 1.25rem;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+        box-shadow: 0 2px 6px var(--wv-shadow-color);
         height: 100%;
+        display: flex;
+        flex-direction: column;
       }
       .wv-model-name {
         font-size: 1.05rem;
         font-weight: 700;
+        line-height: 1.3;
         margin: 0;
       }
       .wv-model-meta {
         font-size: 0.78rem;
-        color: #64748b;
-        margin: 0.15rem 0 1rem 0;
+        color: var(--wv-text-muted);
+        line-height: 1.4;
+        margin: 0.2rem 0 1rem 0;
       }
       .wv-pred-label {
         font-size: 0.76rem;
         text-transform: uppercase;
         letter-spacing: 0.05em;
-        color: #64748b;
+        color: var(--wv-text-muted);
         font-weight: 600;
         margin-bottom: 0.2rem;
       }
       .wv-pred-class {
         font-size: 1.55rem;
         font-weight: 800;
-        color: #0f172a;
+        color: var(--wv-text-primary, inherit);
         line-height: 1.2;
         margin-bottom: 0.15rem;
       }
       .wv-pred-id {
         font-size: 0.9rem;
-        color: #475569;
+        color: var(--wv-text-secondary);
         font-weight: 500;
         margin-bottom: 1rem;
+      }
+      .wv-conf-block {
+        margin-top: auto;
       }
       .wv-conf-row {
         display: flex;
@@ -249,18 +371,19 @@ st.markdown(
       }
       .wv-conf-title {
         font-size: 0.82rem;
-        color: #475569;
+        color: var(--wv-text-secondary);
         font-weight: 600;
       }
       .wv-conf-val {
         font-size: 1.2rem;
         font-weight: 700;
-        color: #0f172a;
+        color: var(--wv-text-primary, inherit);
+        font-variant-numeric: tabular-nums;
       }
       .wv-bar-track {
         width: 100%;
         height: 9px;
-        background: #e2e8f0;
+        background: var(--wv-track);
         border-radius: 999px;
         overflow: hidden;
       }
@@ -273,42 +396,50 @@ st.markdown(
         padding: 0.75rem 1rem;
         border-radius: 10px;
         font-size: 0.9rem;
+        line-height: 1.5;
       }
       .wv-agree {
-        background: #f0fdf4;
-        border: 1px solid #bbf7d0;
-        color: #166534;
+        background: var(--wv-agree-bg);
+        border: 1px solid var(--wv-agree-border);
+        color: var(--wv-agree-text, inherit);
       }
       .wv-diff {
-        background: #fffbeb;
-        border: 1px solid #fde68a;
-        color: #92400e;
+        background: var(--wv-diff-bg);
+        border: 1px solid var(--wv-diff-border);
+        color: var(--wv-diff-text, inherit);
+      }
+      .wv-prob-header {
+        font-size: 0.95rem;
+        font-weight: 700;
+        margin: 0 0 0.65rem 0;
       }
       .wv-prob-row {
         display: flex;
         align-items: center;
         gap: 0.6rem;
         font-size: 0.84rem;
-        margin-bottom: 0.4rem;
+        margin-bottom: 0.45rem;
       }
       .wv-prob-name {
-        width: 82px;
+        width: 92px;
         font-weight: 600;
-        color: #334155;
+        color: var(--wv-text-primary, inherit);
+        white-space: nowrap;
         flex-shrink: 0;
       }
       .wv-prob-track {
         flex: 1;
         height: 7px;
-        background: #f1f5f9;
+        background: var(--wv-track-soft);
         border-radius: 999px;
         overflow: hidden;
       }
       .wv-prob-pct {
-        width: 48px;
+        width: 56px;
         text-align: right;
-        color: #475569;
+        color: var(--wv-text-secondary);
         font-variant-numeric: tabular-nums;
+        white-space: nowrap;
         flex-shrink: 0;
       }
     </style>
@@ -341,28 +472,39 @@ if missing:
 # Muat kedua model sekali di awal
 loaded = {}
 for arch, ckpt_path in ckpt_paths.items():
-    model, class_names, device = load_trained_model(arch, str(ckpt_path), ckpt_path.stat().st_mtime)
+    try:
+        st_stat = ckpt_path.stat()
+        model, class_names, device = load_trained_model(
+            arch, str(ckpt_path), (st_stat.st_mtime_ns, st_stat.st_size)
+        )
+    except Exception as exc:
+        st.error(
+            f"Gagal memuat model **{MODEL_SPECS[arch]['label']}** "
+            f"dari `{ckpt_path.name}`: {exc}"
+        )
+        st.stop()
     loaded[arch] = (model, class_names, device)
 
 uploaded = st.file_uploader(
     "Upload gambar sampah untuk diuji",
-    type=["jpg", "jpeg", "png", "webp"],
+    type=["jpg", "jpeg", "png", "webp", "jfif"],
 )
 
 if uploaded is None:
-    st.info("Silakan pilih atau tarik satu gambar sampah (`JPG`, `PNG`, atau `WEBP`) ke kotak di atas untuk melihat perbandingan prediksi kedua model.")
+    st.info(
+        "Silakan pilih atau tarik satu gambar sampah (`JPG`, `PNG`, `WEBP`, atau `JFIF`) "
+        "ke kotak di atas untuk melihat perbandingan prediksi kedua model."
+    )
     st.stop()
 
 # Baca & proses gambar persis seperti protokol evaluasi notebook
 try:
-    with Image.open(uploaded) as raw_im:
-        orig_w, orig_h = raw_im.size
-        clean_im = standardize_image(raw_im)
+    raw_bytes = uploaded.getvalue()
+    clean_im, (orig_w, orig_h) = load_and_standardize_image(raw_bytes)
+    input_tensor = EVAL_TRANSFORM(clean_im)
 except Exception as exc:
-    st.error(f"Gambar tidak dapat dibaca: {exc}")
+    st.error(f"Gambar tidak dapat dibaca atau diproses: {exc}")
     st.stop()
-
-input_tensor = EVAL_TRANSFORM(clean_im)
 
 # Tampilkan pratinjau gambar
 uri = pil_to_data_uri(clean_im)
@@ -379,17 +521,21 @@ st.markdown(
 
 # Jalankan prediksi pada kedua model
 results = {}
-for arch, (model, class_names, device) in loaded.items():
-    probs = predict_single(model, input_tensor, device)
-    top_idx = int(probs.argmax())
-    pred_cls = class_names[top_idx]
-    results[arch] = {
-        "pred": pred_cls,
-        "pred_id": CLASS_LABELS_ID.get(pred_cls, pred_cls),
-        "conf": float(probs[top_idx]) * 100.0,
-        "probs": probs,
-        "class_names": class_names,
-    }
+try:
+    for arch, (model, class_names, device) in loaded.items():
+        probs = predict_single(model, input_tensor, device)
+        top_idx = int(probs.argmax())
+        pred_cls = class_names[top_idx]
+        results[arch] = {
+            "pred": pred_cls,
+            "pred_id": CLASS_LABELS_ID.get(pred_cls, pred_cls),
+            "conf": float(probs[top_idx]) * 100.0,
+            "probs": probs,
+            "class_names": class_names,
+        }
+except Exception as exc:
+    st.error(f"Gagal menjalankan inferensi model: {exc}")
+    st.stop()
 
 # Tampilkan 2 kartu hasil bersebelahan
 col_left, col_right = st.columns(2, gap="medium")
@@ -397,6 +543,7 @@ col_left, col_right = st.columns(2, gap="medium")
 for col, arch in zip((col_left, col_right), ("mobilenet_v2", "efficientnet_b0")):
     spec = MODEL_SPECS[arch]
     res = results[arch]
+    accent = f"var({spec['color_var']})"
     bar_w = max(1.0, min(100.0, res["conf"]))
     pred_title = html.escape(res["pred"].upper())
     pred_id = html.escape(res["pred_id"])
@@ -404,18 +551,20 @@ for col, arch in zip((col_left, col_right), ("mobilenet_v2", "efficientnet_b0"))
     with col:
         st.markdown(
             f"""
-            <div class="wv-card" style="border-top: 4px solid {spec['color']};">
-              <p class="wv-model-name" style="color: {spec['color']};">{spec['label']}</p>
-              <p class="wv-model-meta">{spec['meta']}</p>
+            <div class="wv-card" style="border-top: 4px solid {accent};">
+              <div class="wv-model-name" style="color: {accent};">{spec['label']}</div>
+              <div class="wv-model-meta">{spec['meta']}</div>
               <div class="wv-pred-label">Prediksi Kelas</div>
               <div class="wv-pred-class">{pred_title}</div>
               <div class="wv-pred-id">{pred_id}</div>
-              <div class="wv-conf-row">
-                <span class="wv-conf-title">Confidence</span>
-                <span class="wv-conf-val">{res['conf']:.1f}%</span>
-              </div>
-              <div class="wv-bar-track">
-                <div class="wv-bar-fill" style="width: {bar_w:.1f}%; background: {spec['color']};"></div>
+              <div class="wv-conf-block">
+                <div class="wv-conf-row">
+                  <span class="wv-conf-title">Confidence</span>
+                  <span class="wv-conf-val">{res['conf']:.1f}%</span>
+                </div>
+                <div class="wv-bar-track">
+                  <div class="wv-bar-fill" style="width: {bar_w:.1f}%; background: {accent};"></div>
+                </div>
               </div>
             </div>
             """,
@@ -426,7 +575,7 @@ for col, arch in zip((col_left, col_right), ("mobilenet_v2", "efficientnet_b0"))
 m_res = results["mobilenet_v2"]
 e_res = results["efficientnet_b0"]
 if m_res["pred"] == e_res["pred"]:
-    diff_pp = abs(e_res["conf"] - m_res["conf"])
+    diff_pp = abs(round(e_res["conf"], 1) - round(m_res["conf"], 1))
     st.markdown(
         f'<div class="wv-summary wv-agree">'
         f'Kedua model sepakat memprediksi <b>{html.escape(e_res["pred"])}</b> '
@@ -449,18 +598,19 @@ with st.expander("Lihat rincian probabilitas seluruh 7 kelas"):
     for col, arch in zip((d_left, d_right), ("mobilenet_v2", "efficientnet_b0")):
         spec = MODEL_SPECS[arch]
         res = results[arch]
+        accent = f"var({spec['color_var']})"
         order = np.argsort(res["probs"])[::-1]
-        rows_html = []
+        rows_html = [f'<div class="wv-prob-header" style="color: {accent};">{spec["label"]}</div>']
         for idx in order:
             cname = html.escape(res["class_names"][int(idx)])
             pct = float(res["probs"][int(idx)]) * 100.0
+            bar_pct = 0.0 if pct < 0.05 else max(1.0, min(100.0, pct))
             rows_html.append(
                 f'<div class="wv-prob-row">'
                 f'<span class="wv-prob-name">{cname}</span>'
-                f'<div class="wv-prob-track"><div class="wv-bar-fill" style="width:{max(0.5, pct):.1f}%;background:{spec["color"]};"></div></div>'
+                f'<div class="wv-prob-track"><div class="wv-bar-fill" style="width:{bar_pct:.1f}%;background:{accent};"></div></div>'
                 f'<span class="wv-prob-pct">{pct:.1f}%</span>'
                 f'</div>'
             )
         with col:
-            st.markdown(f"**{spec['label']}**")
             st.markdown("".join(rows_html), unsafe_allow_html=True)
